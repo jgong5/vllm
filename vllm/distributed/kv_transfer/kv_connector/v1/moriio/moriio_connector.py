@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import contextlib
+import copy
 import dataclasses
 import functools
 import logging
@@ -324,8 +325,9 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
             "kv_transfer_config must be set for MoRIIOConnector"
         )
 
-        self.kv_transfer_config = vllm_config.kv_transfer_config
         self._set_port_defaults(vllm_config)
+        vllm_config = self._offset_dense_dp_ports(vllm_config)
+        self.kv_transfer_config = vllm_config.kv_transfer_config
 
         self.engine_id = (
             str(resolve_host_ip(self.kv_transfer_config.kv_connector_extra_config))
@@ -390,6 +392,37 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
 
         if "notify_port" not in extra_config or not extra_config["notify_port"]:
             extra_config["notify_port"] = MoRIIOConstants.DEFAULT_NOTIFY_PORT
+
+    @staticmethod
+    def _offset_dense_dp_ports(vllm_config: VllmConfig) -> VllmConfig:
+        """Give each DP rank of a dense model its own handshake and notify ports.
+
+        Such a rank runs as an independent engine with data_parallel_rank 0, so
+        the port offsets, which use data_parallel_rank, are the same for every
+        rank; only data_parallel_index still tells the ranks apart. For a MoE
+        model the two are equal and the ports stay as configured.
+        """
+        parallel_config = vllm_config.parallel_config
+        dp_offset = (
+            parallel_config.data_parallel_index - parallel_config.data_parallel_rank
+        )
+        if dp_offset == 0:
+            return vllm_config
+
+        # Return a copy: the scheduler and worker connectors of one process share
+        # vllm_config, so offsetting it in place would apply the offset twice.
+        assert vllm_config.kv_transfer_config is not None
+        extra_config = dict(vllm_config.kv_transfer_config.kv_connector_extra_config)
+        for key in ("handshake_port", "notify_port"):
+            # world_size (TP size x PP size) is how many ports one DP rank uses.
+            extra_config[key] = (
+                int(extra_config[key]) + dp_offset * parallel_config.world_size
+            )
+
+        vllm_config = copy.copy(vllm_config)
+        vllm_config.kv_transfer_config = copy.copy(vllm_config.kv_transfer_config)
+        vllm_config.kv_transfer_config.kv_connector_extra_config = extra_config
+        return vllm_config
 
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
